@@ -1,11 +1,13 @@
 ---
 name: offline-icm-harness
-description: 长流程离线护栏（ICM + Graphify 叠加层）：搭建纯本地决策账本、负向记忆、换班交接、确定性门禁、revision 乐观锁、三栏证据状态机、write_scopes 越界守卫与 .docx/.md 镜像 Diff，适用于机密/离线建模与报告项目。
+description: 长流程离线护栏（ICM + Graphify 叠加层）：搭建纯本地决策账本、负向记忆、换班交接、确定性门禁、revision 乐观锁、三栏证据状态机、verify_cmd 真实执行（超时/环境脱敏/输出封顶）、write_scopes 越界守卫与 .docx/.md 镜像 Diff，适用于机密/离线建模与报告项目。
 ---
 
 # Offline ICM Harness
 
 在现有 ICM（文件夹路由）+ Graphify（知识图谱）底座上，叠加**零外部重框架依赖、100% 离线合规**的长流程执行护栏：用磁盘状态机、确定性脚本门禁（*red/green/halt*）与换班交接替代易衰减的长对话。
+
+当前版本：v2.1（`scripts/verify_stage.py` v2.1，纯 Python 标准库）。
 
 ## 何时加载外置参考
 
@@ -43,22 +45,23 @@ python -I _tools/verify_stage.py --record-author <TASK_ID> --summary "<短摘要
 python -I _tools/verify_stage.py --stage all --task <TASK_ID>
 ```
 
-- **Green（退出码 0）**：校验通过，`verify_cmd_result` 已绑定当前 `revision`；脚本同步检查 `tasks.yaml` 依赖守卫、`write_scopes` 越界写入、`graphify-out/graph.json` 漂移，并输出 `Next Ready` 任务。
-- **Red（退出码 1）**：自动生成 `review_blockers.md` 并将跨会话累计 `attempts + 1`；逐项修复后重跑。
+- **Green（退出码 0）**：内置校验通过后，若 `tasks.yaml` 声明了 `verify_cmd`（且不是调用 `verify_stage.py` 自身的自引用门禁），脚本会在工作区根**真实执行**它：默认超时 300s（任务级 `verify_timeout` 可调，1–3600s），超时杀进程树；子进程环境自动剔除密钥/凭据/加载器类变量；stdout/stderr 各封顶 1 MiB，失败输出脱敏后落盘 `.snapshots/verify_<TASK_ID>.log`。`verify_cmd_result` 记录真实退出码、耗时、是否超时并绑定当前 `revision`；脚本同步检查 `tasks.yaml` 依赖守卫、`write_scopes` 越界写入、`graphify-out/graph.json` 漂移，并输出 `Next Ready` 任务。
+- **Red（退出码 1）**：自动生成 `review_blockers.md` 并将跨会话累计 `attempts + 1`；若失败来自真实 `verify_cmd`，阻断清单只带脱敏后的输出预览（≤1500 字）并指向完整日志；逐项修复后重跑。
 - **Halt（退出码 2）**：触发不可恢复故障（`STATE_CORRUPT` / `REVIEW_UNAVAILABLE` / `INVALID_VERDICT_PREFIX` / `OUTPUT_TRUNCATED`）或返工轮次达 `max_attempts` 上限（`BUDGET_EXHAUSTED`）。**必须立即停机上报人工**，严禁自动重试、跳过审查或私自加预算；人工确认后通过 `--grant-budget <TASK_ID> --add N` 或 `--clear-halt <TASK_ID>` 显式放行。
+- **调试开关**：`--skip-verify-cmd` 只跳过 `verify_cmd` 的真实执行（内置校验仍跑），仅用于排障，不可作为验收依据。
 
 **完成判据**：本阶段 `verify_cmd`、`verify_stage.py` 与既有 ICM 校验全部退出码 0，且 0 越界写入。
 
 ### 4. 独立只读审查、乐观锁锁存与换班（Audit, Accept & Handoff）
 
 1. 查看 `.snapshots/*.diff`（纯本地 `.docx`/`.md` 文本镜像差异）。
-2. `require_review: true` 的阶段必须起一个**全新上下文的只读审查会话**（提示词见 [`references/patterns.md`](references/patterns.md)），强制首行输出 `APPROVED:` 或 `CHANGES_REQUESTED (P0|P1):` 并附证据；落盘后写入状态机：
+2. `require_review: true` 的阶段必须起一个**全新上下文的只读审查会话**（提示词见 [`references/patterns.md`](references/patterns.md)），强制首行输出 `APPROVED:` 或 `CHANGES_REQUESTED (P0|P1):` 并附证据；落盘后写入状态机。裁决只认字面首行（引用 `>`、代码块、标题、列表等装饰行无效），首行冒号后须含实质证据；同一份报告里同时出现 `APPROVED` 与 `CHANGES_REQUESTED` 标记按矛盾裁决处理，触发 `INVALID_VERDICT_PREFIX` 停机：
 
 ```bash
 python -I _tools/verify_stage.py --record-review <TASK_ID> --file .snapshots/review_<TASK_ID>.md
 ```
 
-3. 确认无误后锁存快照与 `accepted_revision`（若产物随后被改动，SHA-256 指纹会自动令 `revision + 1` 并触发 `reopen`，旧审核立即失效）：
+3. 确认无误后锁存快照与 `accepted_revision`，同时写入 `accepted_digest`（覆盖任务契约要点、作者产出摘要/引用与产物哈希的 16 位 SHA-256 证据摘要）。若产物随后被改动，SHA-256 指纹会自动令 `revision + 1` 并触发 `reopen`，旧审核立即失效；若 `title` / `verify_cmd` / `verify_timeout` / `write_scopes` / `artifacts` / `require_review`、作者摘要或产物任一在审查后变化，`done` 校验与 `--accept` 都会报 `[证据摘要失效]`，必须重新独立审查：
 
 ```bash
 python -I _tools/verify_stage.py --stage report --task <TASK_ID> --accept --commit "milestone: <stage-id> accepted"
@@ -80,3 +83,5 @@ python -I _tools/verify_stage.py --stage report --task <TASK_ID> --accept --comm
 - **100% 离线合规**：本地 `git init` 绝不配置 `remote`；大体积原始数据、PDF、Office 二进制列入 `.gitignore`；`.docx` 差异通过本地 `.snapshots/` 文本镜像比对。
 - **单一事实源**：历史 `concepts/` 或旧草稿与 `decisions/` 冲突时，一律以 `decisions/` 最新 `Ruling` 与 `active_spec.json` 为准。
 - **结构拆解**：单文件报告组装脚本超过 500 行时，按章节拆分为 `sections/` 模块，降低长上下文局部修改漏改风险。
+- **真实门禁**：`verify_cmd_result.exit_code` 来自真实执行（仅未声明 `verify_cmd`、自引用门禁或嵌套调用时才回落到内置校验，并标记 `executed: false`）；`verify_cmd` 不应产生 `write_scopes` 之外的改动，否则下次门禁会被 `[越界写入]` 阻断。
+- **受保护路径**：`write_scopes` 不得声明 `.git` / `.svn` / `.hg` / `.ssh` 目录或 `.env*`、`*.pem`、`*.key`、`id_rsa`、`.git-credentials`、`secrets.json` 等凭据/密钥类文件；Windows 下 `write_scopes` 匹配大小写不敏感。

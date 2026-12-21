@@ -1,6 +1,8 @@
 # {{PROJECT_NAME}} 长流程冲刺任务清单（静态任务契约）
 # 动态执行态（revision、三栏证据、轮次计数、停机态）由 _tools/verify_stage.py 自动维护在 decisions/task_state.json。
 # 规则：每项任务必须通过 verify_cmd（退出码 0）且 accepted_revision == revision 后才可标为 done。
+# v2.1：带 --task 运行门禁且内置校验全绿后，verify_cmd 会被真实执行（默认超时 300s，可用 verify_timeout 覆盖，范围 1..3600）。
+#       若 verify_cmd 调用的是 verify_stage.py 自身（自引用门禁），则视为由本次内置校验承担，不重复执行。
 
 sprint: "v1-delivery"
 active_spec: "decisions/active_spec.json"
@@ -14,6 +16,7 @@ tasks:
     write_scopes: [decisions/, _tools/, HANDOFF.md, tasks.yaml, .gitignore]
     max_attempts: 3
     require_review: false
+    verify_timeout: 300
     verify_cmd: "python -I _tools/verify_stage.py --stage state"
 
   - id: T1-core-analysis

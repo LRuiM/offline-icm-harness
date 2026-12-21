@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-通用离线 ICM 确定性阶段门禁与状态机脚本 v2.0（100% Python 标准库，支持 python -I 隔离模式）
+通用离线 ICM 确定性阶段门禁与状态机脚本 v2.1（100% Python 标准库，支持 python -I 隔离模式）
 
 退出码约定:
   0 — PASS（全部硬校验通过）
@@ -20,15 +20,24 @@
      python -I _tools/verify_stage.py --grant-budget T2-report-draft --add 2 --reason "口径调整后重跑"
      python -I _tools/verify_stage.py --clear-halt T2-report-draft
      python -I _tools/verify_stage.py --halt T2-report-draft --reason REVIEW_UNAVAILABLE --detail "审核会话未启动"
+  6. 真实执行 verify_cmd（带 --task 且门禁内置校验全绿后自动触发）:
+     - tasks.yaml 可用 verify_timeout 指定超时秒数（默认 300，上限 3600），超时杀进程树；
+     - 子进程环境自动剔除密钥/加载器类变量，输出封顶 1 MiB，失败输出脱敏后落盘 .snapshots/verify_<TASK_ID>.log；
+     - verify_cmd 若指向 verify_stage.py 自身（自引用门禁）则跳过重复执行，由本次内置校验承担；
+     - 仅调试时可用 --skip-verify-cmd 跳过真实执行。
 """
 import argparse
 import difflib
 import hashlib
 import json
+import os
 import py_compile
 import re
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime
@@ -49,6 +58,40 @@ W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 MAX_INLINE_CHARS = 1500
 DEFAULT_MAX_ATTEMPTS = 3
+
+# ---- verify_cmd 真实执行（verify-gate）参数 ----
+DEFAULT_VERIFY_TIMEOUT_SECONDS = 300
+MAX_VERIFY_TIMEOUT_SECONDS = 3600
+VERIFY_CAPTURE_CAP_BYTES = 1024 * 1024
+VERIFY_PREVIEW_CHARS = 1500
+VERIFY_ENV_GUARD = "OFFLINE_ICM_INSIDE_VERIFY"
+VERIFY_SELF_REF_RE = re.compile(r"verify_stage\.py", re.IGNORECASE)
+SECRET_ENV_RE = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|PRIVATE", re.IGNORECASE)
+UNSAFE_ENV_RE = re.compile(
+    r"^(?:NODE_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_[A-Z0-9_]*|BASH_ENV|ENV|ZDOTDIR|CDPATH|PROMPT_COMMAND|IFS|"
+    r"GIT_SSH_COMMAND|GIT_EXTERNAL_DIFF|GIT_EDITOR|GIT_PAGER|PYTHONSTARTUP|PYTHONINSPECT|PYTHONHOME|PYTHONPATH|"
+    r"PERL5OPT|R_PROFILE_USER|R_ENVIRON_USER)$",
+    re.IGNORECASE,
+)
+PROXY_ENV_RE = re.compile(r"^(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)$", re.IGNORECASE)
+REDACT_PATTERNS = (
+    (
+        re.compile(
+            r"(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|api[_-]?key|authorization)[A-Za-z0-9_]*\s*[:=]\s*)(\S+)"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"), r"\1[REDACTED]@"),
+)
+
+# ---- write_scopes 受保护路径（write-scope-policy）----
+PROTECTED_SCOPE_SEGMENTS = (".git", ".svn", ".hg", ".ssh")
+PROTECTED_FILE_RE = re.compile(
+    r"^(?:\.env(?:\..*)?|.*\.env|.*\.pem|.*\.key|.*\.p12|.*\.pfx|.*\.keystore|.*\.jks|.*\.ppk|"
+    r"id_rsa|id_dsa|id_ecdsa|id_ed25519|.*\.npmrc|.*\.netrc|_netrc|.*\.pypirc|.*\.git-credentials|"
+    r".*\.htpasswd|credentials|credentials\.json|secrets\.json|secrets\.ya?ml)$",
+    re.IGNORECASE,
+)
 
 # 护栏自身元数据白名单：不触发 write_scopes 越界误报
 HARNESS_META_ALLOWLIST = (
@@ -108,6 +151,205 @@ def load_spec(spec_path: Path) -> dict:
     return json.loads(spec_path.read_text(encoding="utf-8-sig"))
 
 
+def validate_write_scope(scope: str, label: str = "write_scopes") -> str:
+    """write_scopes 白名单校验：除相对路径约束外，禁止把受保护目录或凭据/密钥类文件声明为可写范围"""
+    norm = validate_rel_path(scope, label)
+    for seg in PurePosixPath(norm).parts:
+        if seg.lower() in PROTECTED_SCOPE_SEGMENTS:
+            raise ValueError(f"[{label}非法] 不得把受保护目录 `{seg}` 声明为 write_scopes: `{scope}`")
+        if PROTECTED_FILE_RE.match(seg):
+            raise ValueError(f"[{label}非法] 不得把凭据/密钥类文件声明为 write_scopes: `{scope}`")
+    return norm
+
+
+def compute_evidence_digest(task_def: dict, entry: dict) -> str:
+    """审查/锁存所覆盖内容的规范化指纹：任务契约要点 + 作者产出 + 产物哈希（显示型元数据不参与）"""
+    author = entry.get("author_output") or {}
+    payload = {
+        "id": task_def.get("id", ""),
+        "title": task_def.get("title", ""),
+        "verify_cmd": task_def.get("verify_cmd", ""),
+        "verify_timeout": int(task_def.get("verify_timeout", DEFAULT_VERIFY_TIMEOUT_SECONDS)),
+        "write_scopes": list(task_def.get("write_scopes") or []),
+        "artifacts": list(task_def.get("artifacts") or []),
+        "require_review": bool(task_def.get("require_review")),
+        "author_summary": str(author.get("summary", "") or ""),
+        "author_ref": str(author.get("artifact_ref", "") or ""),
+        "artifact_hash": str(entry.get("artifact_hash", "") or ""),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def redact_secrets(text: str) -> str:
+    out = text
+    for rx, repl in REDACT_PATTERNS:
+        out = rx.sub(repl, out)
+    return out
+
+
+def sanitize_verify_env() -> dict:
+    """子进程环境脱敏：剔除密钥/凭据/加载器类变量与带口令的代理变量，并注入嵌套调用保护标记"""
+    result = {}
+    for key, value in os.environ.items():
+        if SECRET_ENV_RE.search(key) or UNSAFE_ENV_RE.match(key):
+            continue
+        if PROXY_ENV_RE.match(key) and "@" in value:
+            continue
+        result[key] = value
+    result[VERIFY_ENV_GUARD] = "1"
+    return result
+
+
+def _kill_process_tree(proc) -> None:
+    """优先杀整棵进程树（Windows: taskkill /T /F；POSIX: killpg），失败时退回 proc.kill() 并做短宽限等待"""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, check=False)
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=2)
+        return
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def run_verify_command(cmd: str, timeout_seconds: int) -> dict:
+    """真实执行 verify_cmd：超时杀进程树、环境脱敏、stdout/stderr 各封顶 1 MiB（临时文件承接，避免管道死锁）"""
+    started = time.monotonic()
+    outcome = {"exit_code": None, "timed_out": False, "duration_ms": 0, "output": "", "error": ""}
+    try:
+        with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+            kwargs = {
+                "cwd": str(ROOT),
+                "env": sanitize_verify_env(),
+                "stdin": subprocess.DEVNULL,
+                "stdout": out_f,
+                "stderr": err_f,
+                "shell": True,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                kwargs["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **kwargs)
+            try:
+                proc.wait(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                outcome["timed_out"] = True
+                _kill_process_tree(proc)
+            outcome["exit_code"] = proc.returncode
+            out_f.seek(0)
+            err_f.seek(0)
+            stdout = out_f.read(VERIFY_CAPTURE_CAP_BYTES).decode("utf-8", errors="replace")
+            stderr = err_f.read(VERIFY_CAPTURE_CAP_BYTES).decode("utf-8", errors="replace")
+            parts = []
+            if stderr.strip():
+                parts.append("stderr:\n" + stderr.rstrip())
+            if stdout.strip():
+                parts.append("stdout:\n" + stdout.rstrip())
+            outcome["output"] = "\n\n".join(parts)
+    except Exception as exc:
+        outcome["error"] = f"{type(exc).__name__}: {exc}"
+    outcome["duration_ms"] = int((time.monotonic() - started) * 1000)
+    return outcome
+
+
+def record_verify_execution(task_def: dict, entry: dict, stage: str, skip: bool) -> list[str]:
+    """门禁内置校验全绿后真实执行 tasks.yaml 的 verify_cmd，并把退出码/耗时/日志引用绑定进 verify_cmd_result。
+
+    返回阻断错误列表：空列表表示通过（含未声明 verify_cmd、自引用门禁或显式跳过）。
+    自引用门禁（verify_cmd 调用 verify_stage.py 自身）不重复执行，避免递归与状态读写竞争。
+    """
+    tid = task_def["id"]
+    cmd = (task_def.get("verify_cmd") or "").strip()
+    rev = int(entry.get("revision", 1))
+    base = {"stage": stage, "revision": rev, "updated_at": now_str()}
+    self_ref = bool(VERIFY_SELF_REF_RE.search(cmd))
+    if not cmd:
+        entry["verify_cmd_result"] = {**base, "exit_code": 0, "executed": False, "timed_out": False, "duration_ms": 0,
+                                      "note": "未声明 verify_cmd，仅内置门禁校验通过"}
+        return []
+    if skip or self_ref or os.environ.get(VERIFY_ENV_GUARD) == "1":
+        if skip:
+            note = "已按 --skip-verify-cmd 跳过真实执行（仅内置门禁校验通过）"
+        elif self_ref:
+            note = "自引用验收命令（调用 verify_stage.py 自身），由本次门禁内置校验承担，不重复执行"
+        else:
+            note = "嵌套调用保护：当前已在 verify_cmd 执行内，不重复执行"
+        print(f"[verify_cmd] 跳过真实执行: `{tid}` — {note}")
+        entry["verify_cmd_result"] = {**base, "exit_code": 0, "executed": False, "timed_out": False, "duration_ms": 0, "note": note}
+        return []
+
+    timeout_s = min(max(1, int(task_def.get("verify_timeout", DEFAULT_VERIFY_TIMEOUT_SECONDS))), MAX_VERIFY_TIMEOUT_SECONDS)
+    outcome = run_verify_command(cmd, timeout_s)
+    exit_code = outcome["exit_code"]
+    passed = (not outcome["timed_out"]) and (not outcome["error"]) and exit_code == 0
+    if passed:
+        entry["verify_cmd_result"] = {
+            **base,
+            "exit_code": 0,
+            "executed": True,
+            "timed_out": False,
+            "duration_ms": outcome["duration_ms"],
+            "summary": f"verify_cmd passed (exit 0, {outcome['duration_ms']}ms)",
+        }
+        print(f"[verify_cmd] 通过: `{tid}` (exit 0, {outcome['duration_ms']}ms, timeout {timeout_s}s)")
+        return []
+
+    # 失败/超时：完整输出脱敏后落盘，阻断信息只带短预览
+    redacted = redact_secrets(outcome["output"])
+    header = (
+        f"# verify_cmd log\n# task: {tid}\n# revision: v{rev}\n# cmd: {cmd}\n"
+        f"# exit_code: {exit_code}\n# timed_out: {outcome['timed_out']}\n# duration_ms: {outcome['duration_ms']}\n"
+    )
+    if outcome["error"]:
+        header += f"# error: {outcome['error']}\n"
+    SNAPSHOT_DIR.mkdir(exist_ok=True)
+    safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", tid)
+    log_path = SNAPSHOT_DIR / f"verify_{safe_id}.log"
+    body = redacted if redacted.endswith("\n") or not redacted else redacted + "\n"
+    log_path.write_text(header + "\n" + body, encoding="utf-8", newline="\n")
+    log_ref = log_path.relative_to(ROOT).as_posix()
+    preview = redacted.strip()
+    if len(preview) > VERIFY_PREVIEW_CHARS:
+        preview = preview[:VERIFY_PREVIEW_CHARS].rstrip() + "…"
+    summary = (
+        f"verify_cmd timed out after {timeout_s}s"
+        if outcome["timed_out"]
+        else f"verify_cmd failed (exit {exit_code}, {outcome['duration_ms']}ms)"
+    )
+    entry["verify_cmd_result"] = {
+        **base,
+        "exit_code": exit_code if isinstance(exit_code, int) else -1,
+        "executed": True,
+        "timed_out": outcome["timed_out"],
+        "duration_ms": outcome["duration_ms"],
+        "summary": summary,
+        "log_ref": log_ref,
+    }
+    msg = f"[verify_cmd 失败] 任务 `{tid}` 验收命令未通过（{summary}）；完整输出: `{log_ref}`"
+    if outcome["error"]:
+        msg += f"\n    执行错误: {outcome['error'][:300]}"
+    if preview:
+        msg += f"\n    输出预览:\n{preview}"
+    return [msg]
+
+
 def load_task_state(state_path: Path, required: bool = False) -> dict:
     """加载 decisions/task_state.json；若文件损坏则立即 HALT（退出码 2），禁止静默覆盖"""
     if not state_path.is_file():
@@ -141,6 +383,7 @@ def ensure_task_entry(state: dict, task_id: str, max_attempts: int = DEFAULT_MAX
         tasks[task_id] = {
             "revision": 1,
             "accepted_revision": 0,
+            "accepted_digest": "",
             "artifact_hash": "",
             "attempts": 0,
             "max_attempts": max_attempts,
@@ -293,6 +536,7 @@ def parse_tasks_yaml_stdlib(tasks_path: Path) -> list[dict]:
                 "artifacts": [],
                 "max_attempts": DEFAULT_MAX_ATTEMPTS,
                 "require_review": False,
+                "verify_timeout": DEFAULT_VERIFY_TIMEOUT_SECONDS,
             }
             continue
         if cur is None:
@@ -323,6 +567,10 @@ def parse_tasks_yaml_stdlib(tasks_path: Path) -> list[dict]:
             if m_rr:
                 cur["require_review"] = m_rr.group(1).lower() == "true"
                 continue
+            m_vt = re.match(r"^\s+verify_timeout:\s*(\d+)\s*$", line)
+            if m_vt:
+                cur["verify_timeout"] = int(m_vt.group(1))
+                continue
     if cur:
         tasks.append(cur)
     return tasks
@@ -337,7 +585,7 @@ def check_write_scopes(task: dict) -> list[str]:
     norm_scopes: list[str] = []
     for s in scopes:
         try:
-            norm_scopes.append(validate_rel_path(s, f"write_scopes({task['id']})"))
+            norm_scopes.append(validate_write_scope(s, f"write_scopes({task['id']})"))
         except ValueError as exc:
             errors.append(str(exc))
     if errors:
@@ -355,15 +603,14 @@ def check_write_scopes(task: dict) -> list[str]:
     if res.returncode != 0:
         return []
 
+    fold = (lambda value: value.lower()) if os.name == "nt" else (lambda value: value)
+
     def in_allowlist(path_posix: str) -> bool:
+        target = fold(path_posix)
         for rule in (*HARNESS_META_ALLOWLIST, *norm_scopes):
-            r = rule.rstrip("/")
-            if rule.endswith("/"):
-                if path_posix == r or path_posix.startswith(r + "/"):
-                    return True
-            else:
-                if path_posix == r or path_posix.startswith(r + "/"):
-                    return True
+            r = fold(rule.rstrip("/"))
+            if target == r or target.startswith(r + "/"):
+                return True
         return False
 
     violations: list[str] = []
@@ -410,12 +657,16 @@ def check_tasks_state(spec: dict, state: dict) -> tuple[list[str], list[str], li
         tid = t["id"]
         st = t["status"]
         # 校验 tasks.yaml 中声明的路径白名单
-        for fld in ("write_scopes", "artifacts"):
-            for p in t.get(fld, []):
-                try:
-                    validate_rel_path(p, f"{fld}({tid})")
-                except ValueError as exc:
-                    errors.append(str(exc))
+        for p in t.get("write_scopes", []):
+            try:
+                validate_write_scope(p, f"write_scopes({tid})")
+            except ValueError as exc:
+                errors.append(str(exc))
+        for p in t.get("artifacts", []):
+            try:
+                validate_rel_path(p, f"artifacts({tid})")
+            except ValueError as exc:
+                errors.append(str(exc))
 
         for dep in t["depends_on"]:
             if dep not in by_id:
@@ -447,6 +698,7 @@ def check_tasks_state(spec: dict, state: dict) -> tuple[list[str], list[str], li
             acc_rev = int(entry.get("accepted_revision", 0))
             ver = entry.get("verify_cmd_result") or {}
             rev_v = entry.get("reviewer_verdict") or {}
+            cur_digest = compute_evidence_digest(t, entry)
 
             if st == "done":
                 if acc_rev != rev:
@@ -462,6 +714,14 @@ def check_tasks_state(spec: dict, state: dict) -> tuple[list[str], list[str], li
                         errors.append(
                             f"[缺少独立裁决] 任务 `{tid}` 要求独立审查（require_review: true），但缺少当前 revision=v{rev} 的 `{APPROVED_PREFIX}` 裁决。"
                         )
+                    elif rev_v.get("evidence_digest") and rev_v.get("evidence_digest") != cur_digest:
+                        errors.append(
+                            f"[证据摘要失效] 任务 `{tid}` 独立审查通过后，任务契约要点/作者产出/产物发生了变更（证据摘要不一致），请重新独立审查。"
+                        )
+                if entry.get("accepted_digest") and entry.get("accepted_digest") != cur_digest:
+                    errors.append(
+                        f"[证据摘要失效] 任务 `{tid}` 锁存后证据内容已变化（accepted_digest 不一致），请重跑门禁并重新 --accept。"
+                    )
 
             # 校验内联长度与相对路径白名单
             for col in ("author_output", "reviewer_verdict"):
@@ -786,21 +1046,40 @@ def handle_record_review(task_id: str, file_arg: str | None, text_arg: str | Non
     non_empty_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
     first_line = non_empty_lines[0] if non_empty_lines else ""
 
-    # 校验固定前缀 + 防截断/空证据
+    # 校验固定前缀 + 防截断/空证据 + 防矛盾标记（只认字面首行；引用/代码块/标题/列表装饰的行均不算裁决）
     is_approved = first_line.startswith(APPROVED_PREFIX)
     is_changes = bool(CHANGES_REQ_RE.match(first_line))
     unclosed_fence = raw_text.count("```") % 2 == 1
     body_after_prefix = first_line[len(APPROVED_PREFIX):].strip() if is_approved else (
         re.sub(CHANGES_REQ_RE, "", first_line, count=1).strip() if is_changes else ""
     )
-    has_evidence = len(body_after_prefix) >= 6 or len(non_empty_lines) >= 2
+    has_alnum = bool(re.search(r"[0-9A-Za-z\u4e00-\u9fff]", body_after_prefix))
+    has_evidence = (len(body_after_prefix) >= 6 or len(non_empty_lines) >= 2) and has_alnum
+    contradictory = False
+    if is_approved and any(re.match(r"^\s*CHANGES_REQUESTED\b", ln, re.IGNORECASE) for ln in non_empty_lines):
+        contradictory = True
+    if is_changes and any(re.match(r"^\s*APPROVED\s*:", ln, re.IGNORECASE) for ln in non_empty_lines):
+        contradictory = True
 
-    if not (is_approved or is_changes) or unclosed_fence or not has_evidence:
+    if not (is_approved or is_changes) or unclosed_fence or not has_evidence or contradictory:
         reason = "OUTPUT_TRUNCATED" if unclosed_fence else "INVALID_VERDICT_PREFIX"
-        detail = (
-            f"审查结论首行必须为 `{APPROVED_PREFIX}` 或 `CHANGES_REQUESTED (P0|P1):` 且含非空未截断证据；"
-            f"实际首行: `{first_line[:80]}`"
-        )
+        if contradictory:
+            detail = (
+                f"审查报告同时出现互相矛盾的裁决标记（APPROVED 与 CHANGES_REQUESTED 并存），按非法裁决停机；"
+                f"实际首行: `{first_line[:80]}`"
+            )
+        elif not (is_approved or is_changes):
+            detail = (
+                f"审查结论首行必须为 `{APPROVED_PREFIX}` 或 `CHANGES_REQUESTED (P0|P1):` 且含非空未截断证据；"
+                f"实际首行: `{first_line[:80]}`"
+            )
+        elif unclosed_fence:
+            detail = f"审查报告存在未闭合代码块（疑似输出截断）；实际首行: `{first_line[:80]}`"
+        else:
+            detail = (
+                f"审查结论缺少可核验证据（首行冒号后须含字母/数字等实质内容，或补充证据正文）；"
+                f"实际首行: `{first_line[:80]}`"
+            )
         entry["halted_reason"] = reason
         entry["halted_detail"] = detail
         save_task_state(STATE_PATH, state)
@@ -822,6 +1101,7 @@ def handle_record_review(task_id: str, file_arg: str | None, text_arg: str | Non
         "summary": summary,
         "report_ref": report_ref,
         "revision": entry["revision"],
+        "evidence_digest": compute_evidence_digest(tdef, entry),
         "updated_at": now_str(),
     }
 
@@ -896,12 +1176,13 @@ def handle_grant_budget(task_id: str, add: int, reason: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="通用离线 ICM 确定性阶段门禁与状态机 v2.0")
+    parser = argparse.ArgumentParser(description="通用离线 ICM 确定性阶段门禁与状态机 v2.1")
     parser.add_argument("--stage", default="all", choices=["code", "report", "state", "all"], help="校验阶段")
     parser.add_argument("--spec", default=str(SPEC_PATH), help="active_spec.json 路径")
     parser.add_argument("--target", help="可选：指定要校验的单个文档（相对工作区根或绝对路径）")
     parser.add_argument("--task", help="可选：绑定当前校验到 tasks.yaml 中的任务 ID（启用 revision 乐观锁、write_scopes 与轮次熔断）")
     parser.add_argument("--strict-graph", action="store_true", help="将 Graphify 图谱漂移升格为阻断级错误")
+    parser.add_argument("--skip-verify-cmd", action="store_true", help="仅调试用：跳过真实执行 tasks.yaml 的 verify_cmd（默认在 --task 门禁通过后真实执行）")
     parser.add_argument("--accept", action="store_true", help="硬校验全绿且满足审查要求后锁存快照与 accepted_revision")
     parser.add_argument("--commit", help="配合 --accept 使用：锁存快照后执行纯本地 git commit")
 
@@ -1055,14 +1336,34 @@ def main() -> None:
         print(f"\n已落盘至: {BLOCKERS_PATH.relative_to(ROOT).as_posix()}（请直接喂给执行 Agent 修复后重跑）")
         sys.exit(1)
 
+    # 内置门禁全绿后，真实执行当前任务的 verify_cmd（自引用门禁 / 嵌套调用自动跳过）
+    if task_entry is not None and task_def is not None:
+        verify_errors = record_verify_execution(task_def, task_entry, args.stage, args.skip_verify_cmd)
+        if verify_errors:
+            all_errors.extend(verify_errors)
+            task_entry["attempts"] = int(task_entry.get("attempts", 0)) + 1
+            max_att = int(task_entry.get("max_attempts", task_def["max_attempts"]))
+            if task_entry["attempts"] >= max_att:
+                task_entry["halted_reason"] = "BUDGET_EXHAUSTED"
+                task_entry["halted_detail"] = (
+                    f"任务 `{args.task}` 累计失败已达上限 {task_entry['attempts']}/{max_att} 轮，触发熔断；"
+                    f"请人工裁决后用 `--grant-budget {args.task} --add N` 授权续命。"
+                )
+                save_task_state(STATE_PATH, state)
+                write_blockers(args.stage, [task_entry["halted_detail"], *all_errors], all_warnings, halted_reason="BUDGET_EXHAUSTED")
+                print(f"\nHALT (exit 2): [BUDGET_EXHAUSTED] {task_entry['halted_detail']}")
+                sys.exit(2)
+            save_task_state(STATE_PATH, state)
+            print(f"\nFAIL [{args.stage}] verify_cmd 真实执行未通过：")
+            for i, e in enumerate(all_errors, 1):
+                print(f"  {i}. {e}")
+            write_blockers(args.stage, all_errors, all_warnings)
+            print(f"\n已落盘至: {BLOCKERS_PATH.relative_to(ROOT).as_posix()}（请直接喂给执行 Agent 修复后重跑）")
+            sys.exit(1)
+        state_dirty = True
+
     # 机审全部通过
     if task_entry is not None and task_def is not None:
-        task_entry["verify_cmd_result"] = {
-            "exit_code": 0,
-            "stage": args.stage,
-            "revision": task_entry["revision"],
-            "updated_at": now_str(),
-        }
         state_dirty = True
 
     # 若要求 --accept，校验是否满足独立审查（require_review）与当前 revision 一致
@@ -1079,7 +1380,18 @@ def main() -> None:
                 print(f"\nFAIL: {msg}")
                 write_blockers(args.stage, [msg], all_warnings)
                 sys.exit(1)
+            if rv.get("evidence_digest") and rv.get("evidence_digest") != compute_evidence_digest(task_def, task_entry):
+                if state_dirty:
+                    save_task_state(STATE_PATH, state)
+                msg = (
+                    f"[拒绝锁存] 任务 `{args.task}` 的独立裁决所覆盖的证据摘要与当前不符"
+                    f"（审查通过后任务契约要点/作者产出/产物已变更），请重新独立审查。"
+                )
+                print(f"\nFAIL: {msg}")
+                write_blockers(args.stage, [msg], all_warnings)
+                sys.exit(1)
         task_entry["accepted_revision"] = int(task_entry["revision"])
+        task_entry["accepted_digest"] = compute_evidence_digest(task_def, task_entry)
         state_dirty = True
 
     if state_dirty and state:
