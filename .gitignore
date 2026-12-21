@@ -1,0 +1,3 @@
+.magpie-library
+__pycache__/
+*.pyc

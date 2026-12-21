@@ -1,0 +1,33 @@
+# 纯本地离线 Git 忽略规则（严禁配置任何 remote）
+
+# 常见原始数据、文献与二进制交付件（Word 差异走 .snapshots/ 纯文本镜像）
+*.pdf
+*.zip
+*.xlsx
+*.xls
+*.pptx
+*.rtf
+*.docx
+
+# 图谱大体积缓存与生成物（可由 /graphify 重建）
+graphify-out/cache/
+graphify-out/graph.html
+graphify-out/graph.json
+graphify-out/graph.svg
+
+# 图片与音视频二进制
+*.png
+*.jpg
+*.jpeg
+*.svg
+*.tif
+*.tiff
+
+# 本地镜像快照与运行缓存
+.snapshots/
+__pycache__/
+*.pyc
+.Rhistory
+.RData
+.Rproj.user/
+*.rds

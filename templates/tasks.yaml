@@ -1,0 +1,59 @@
+# {{PROJECT_NAME}} 长流程冲刺任务清单（静态任务契约）
+# 动态执行态（revision、三栏证据、轮次计数、停机态）由 _tools/verify_stage.py 自动维护在 decisions/task_state.json。
+# 规则：每项任务必须通过 verify_cmd（退出码 0）且 accepted_revision == revision 后才可标为 done。
+
+sprint: "v1-delivery"
+active_spec: "decisions/active_spec.json"
+
+tasks:
+  - id: T0-harness-bootstrap
+    priority: P0
+    title: "初始化离线护栏、决策账本与确定性门禁"
+    status: done
+    depends_on: []
+    write_scopes: [decisions/, _tools/, HANDOFF.md, tasks.yaml, .gitignore]
+    max_attempts: 3
+    require_review: false
+    verify_cmd: "python -I _tools/verify_stage.py --stage state"
+
+  - id: T1-core-analysis
+    priority: P0
+    title: "完成核心分析/建模脚本并导出 diagnostics_gate.json"
+    status: pending
+    depends_on: [T0-harness-bootstrap]
+    write_scopes: [scripts/, outputs/]
+    max_attempts: 3
+    require_review: false
+    verify_cmd: "python -I _tools/verify_stage.py --stage code --task T1-core-analysis"
+
+  - id: T2-report-draft
+    priority: P0
+    title: "生成/更新核心交付文档并清零硬门禁阻断项"
+    status: pending
+    depends_on: [T1-core-analysis]
+    write_scopes: [report/, scripts/]
+    artifacts: []
+    max_attempts: 3
+    require_review: false
+    verify_cmd: "python -I _tools/verify_stage.py --stage report --task T2-report-draft"
+
+  - id: T3-independent-audit
+    priority: P0
+    title: "新开干净只读会话独立终审（APPROVED: 且 P0 == 0）并锁存快照"
+    status: pending
+    depends_on: [T2-report-draft]
+    write_scopes: [report/]
+    artifacts: []
+    max_attempts: 3
+    require_review: true
+    verify_cmd: "python -I _tools/verify_stage.py --stage report --task T3-independent-audit --accept --commit \"milestone: report accepted\""
+
+  - id: T4-icm-graph-sync
+    priority: P1
+    title: "同步更新 ICM 概念卡状态（superseded）并增量刷新 graphify-out/"
+    status: pending
+    depends_on: [T3-independent-audit]
+    write_scopes: [concepts/, graphify-out/]
+    max_attempts: 3
+    require_review: false
+    verify_cmd: "python -I _tools/verify_stage.py --stage state --strict-graph --task T4-icm-graph-sync"

@@ -1,0 +1,67 @@
+{
+  "spec_version": "YYYY-MM-DD-v1",
+  "project_name": "{{PROJECT_NAME}}",
+  "headline_zone_ratio": 0.2,
+  "headline_zone_min_chars": 4000,
+  "headline_zone_max_chars": 12000,
+  "primary_must_contain": [
+    {
+      "token": "REPLACE_WITH_PRIMARY_KEY_METRIC",
+      "label": "主分析核心指标或口径标识"
+    }
+  ],
+  "superseded_headline_markers": [
+    {
+      "code": "OLD-SPEC-EXAMPLE",
+      "reason": "已被新裁决替代的旧口径（仅允许出现在敏感性/历史对照节，不得作为摘要主结论）",
+      "headline_tokens": []
+    }
+  ],
+  "mandatory_disclosures": [
+    {
+      "id": "D1-example",
+      "description": "关键边界或局限性必须在正文中透明披露",
+      "any_of_patterns": []
+    }
+  ],
+  "forbidden_patterns": [
+    {
+      "pattern": "REPLACE_WITH_FORBIDDEN_REGEX_IF_NEEDED",
+      "reason": "项目术语/法规/事实红线说明"
+    }
+  ],
+  "code_rules": [
+    {
+      "id": "C1-example",
+      "file": "",
+      "forbid_regex": "",
+      "require_regex": "",
+      "reason": "代码红线（例如禁止硬编码受试者 ID、要求浓度重标等）"
+    }
+  ],
+  "diagnostics_gates": [
+    {
+      "file": "",
+      "metric_key": "max_optimizer_2ll_diff",
+      "max_value": 0.05,
+      "required": false,
+      "description": "可选：由建模脚本导出的数值收敛诊断 JSON"
+    }
+  ],
+  "script_size_watch": [
+    {
+      "file": "",
+      "max_lines": 500,
+      "advice": "超过 500 行建议拆分为分章/分模块文件以降低长上下文修改风险"
+    }
+  ],
+  "graphify_gate": {
+    "graph_file": "graphify-out/graph.json",
+    "watch_dirs": ["decisions", "concepts", "plans", "claims", "sources"],
+    "strict": false
+  },
+  "targets": {
+    "report_md": "",
+    "report_docx": ""
+  }
+}
