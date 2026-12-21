@@ -103,6 +103,20 @@ HARNESS_META_ALLOWLIST = (
     ".snapshots/",
 )
 
+# 产物指纹回退（artifacts 未声明时取 write_scopes）要剔除的账本/状态路径：
+# 这些文件由 harness 自身或人工裁决维护，不应让任务的产物指纹跟着抖动而反复 reopen。
+ARTIFACT_FALLBACK_EXCLUDE = (
+    "HANDOFF.md",
+    "tasks.yaml",
+    "review_blockers.md",
+    ".gitignore",
+    "AGENTS.md",
+    "CONTEXT.md",
+    "decisions/",
+    "_tools/",
+    ".snapshots/",
+)
+
 APPROVED_PREFIX = "APPROVED:"
 CHANGES_REQ_RE = re.compile(r"^CHANGES_REQUESTED\s*\(P[01]\):")
 
@@ -635,12 +649,67 @@ def check_write_scopes(task: dict) -> list[str]:
     return errors
 
 
+def _is_artifact_fallback_excluded(rel_posix: str) -> bool:
+    fold = (lambda value: value.lower()) if os.name == "nt" else (lambda value: value)
+    target = fold(rel_posix.rstrip("/"))
+    for rule in ARTIFACT_FALLBACK_EXCLUDE:
+        r = fold(rule.rstrip("/"))
+        if target == r or target.startswith(r + "/"):
+            return True
+    return False
+
+
 def resolve_task_artifacts(task: dict, spec: dict) -> list[str]:
     if task.get("artifacts"):
         return list(task["artifacts"])
     if task.get("require_review"):
         return [str(v).strip() for v in (spec.get("targets") or {}).values() if v and str(v).strip()]
-    return []
+    # 未声明 artifacts 的普通任务：退化为 write_scopes 中的产出路径（剔除账本/状态路径），
+    # 否则 artifact_hash 恒为空，产物被改也不会触发 revision + 1 / reopen。
+    fallback: list[str] = []
+    for scope in task.get("write_scopes") or []:
+        try:
+            norm = validate_rel_path(str(scope), f"write_scopes({task.get('id', '?')})").rstrip("/")
+        except ValueError:
+            continue
+        if not norm or norm == "." or _is_artifact_fallback_excluded(norm):
+            continue
+        fallback.append(norm)
+    return fallback
+
+
+def find_dependency_cycles(tasks: list[dict]) -> list[list[str]]:
+    """在 tasks.yaml 的 depends_on 依赖图中查找环（三色 DFS，按 tasks.yaml 顺序确定性遍历）"""
+    graph = {t["id"]: [d for d in t["depends_on"] if isinstance(d, str)] for t in tasks}
+    white, gray, black = 0, 1, 2
+    color = {tid: white for tid in graph}
+    stack: list[str] = []
+    cycles: list[list[str]] = []
+    seen: set[tuple[str, ...]] = set()
+
+    def visit(node: str) -> None:
+        color[node] = gray
+        stack.append(node)
+        for nxt in graph.get(node, []):
+            if nxt not in graph:
+                continue
+            if color[nxt] == gray:
+                ring = stack[stack.index(nxt):] + [nxt]
+                body = ring[:-1]
+                start = body.index(min(body))
+                canonical = tuple(body[start:] + body[:start]) + (body[start],)
+                if canonical not in seen:
+                    seen.add(canonical)
+                    cycles.append(list(canonical))
+            elif color[nxt] == white:
+                visit(nxt)
+        stack.pop()
+        color[node] = black
+
+    for tid in graph:
+        if color[tid] == white:
+            visit(tid)
+    return cycles
 
 
 def check_tasks_state(spec: dict, state: dict) -> tuple[list[str], list[str], list[dict], list[str]]:
@@ -737,6 +806,11 @@ def check_tasks_state(spec: dict, state: dict) -> tuple[list[str], list[str], li
 
         if st == "pending" and all(d in by_id and by_id[d]["status"] == "done" for d in t["depends_on"]):
             ready.append(t)
+
+    for ring in find_dependency_cycles(tasks):
+        errors.append(
+            f"[状态机错误] 任务依赖图存在环: {' -> '.join(ring)}（环内任务永远无法变为 ready，请修订 tasks.yaml 的 depends_on）"
+        )
 
     return errors, warnings, ready, halts
 

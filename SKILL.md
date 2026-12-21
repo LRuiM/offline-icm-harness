@@ -82,6 +82,17 @@ python -I _tools/verify_stage.py --stage report --task <TASK_ID> --accept --comm
 
 - **100% 离线合规**：本地 `git init` 绝不配置 `remote`；大体积原始数据、PDF、Office 二进制列入 `.gitignore`；`.docx` 差异通过本地 `.snapshots/` 文本镜像比对。
 - **单一事实源**：历史 `concepts/` 或旧草稿与 `decisions/` 冲突时，一律以 `decisions/` 最新 `Ruling` 与 `active_spec.json` 为准。
+- **产物指纹回退与依赖环守卫**：`artifacts:` 显式声明优先；未声明且 `require_review: false` 的任务自动以其 `write_scopes` 为 `artifact_hash` 来源（剔除 `decisions/`、`_tools/`、`HANDOFF.md`、`tasks.yaml` 等账本/状态路径）；`depends_on` 出现环直接报 `[状态机错误]` 并阻断。
 - **结构拆解**：单文件报告组装脚本超过 500 行时，按章节拆分为 `sections/` 模块，降低长上下文局部修改漏改风险。
 - **真实门禁**：`verify_cmd_result.exit_code` 来自真实执行（仅未声明 `verify_cmd`、自引用门禁或嵌套调用时才回落到内置校验，并标记 `executed: false`）；`verify_cmd` 不应产生 `write_scopes` 之外的改动，否则下次门禁会被 `[越界写入]` 阻断。
 - **受保护路径**：`write_scopes` 不得声明 `.git` / `.svn` / `.hg` / `.ssh` 目录或 `.env*`、`*.pem`、`*.key`、`id_rsa`、`.git-credentials`、`secrets.json` 等凭据/密钥类文件；Windows 下 `write_scopes` 匹配大小写不敏感。
+
+## 反借口清单（Anti-Rationalization）
+
+| 常见偷懒借口 | 硬性反驳（禁止妥协） |
+| --- | --- |
+| “只是微调了小数位/表注，不用重跑门禁或重审” | 任何产物改动都会令 `revision + 1`，未对当前版本重新验过即属未过审。 |
+| “门禁脚本已过，表里数值应该一致，不核对原始日志了” | 脚本只查锚点，不查统计语义与选择性漏报；独立审查必须对照原始日志。 |
+| “审查会话/环境报错了，我先在当前对话自查凑合过” | 同上下文自审无效；不可恢复故障必须 `--halt` 停机上报，严禁跳过。 |
+| “改动很小，没必要记进 `HANDOFF.md` 或 `dead_ends_and_rulings.md`” | 3 行留痕是下个会话（或跨 `agy`/`codex`/`dsh`）不重踩坑的唯一依据。 |
+| “已失败 3 轮只差一点，我顺手再试第 4 轮” | 达 `max_attempts` 熔断说明上游口径或假设可能有误，必须停机交人工裁决。 |
