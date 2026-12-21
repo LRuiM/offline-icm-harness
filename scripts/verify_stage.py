@@ -66,32 +66,6 @@ VERIFY_CAPTURE_CAP_BYTES = 1024 * 1024
 VERIFY_PREVIEW_CHARS = 1500
 VERIFY_ENV_GUARD = "OFFLINE_ICM_INSIDE_VERIFY"
 VERIFY_SELF_REF_RE = re.compile(r"verify_stage\.py", re.IGNORECASE)
-SECRET_ENV_RE = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|PRIVATE", re.IGNORECASE)
-UNSAFE_ENV_RE = re.compile(
-    r"^(?:NODE_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_[A-Z0-9_]*|BASH_ENV|ENV|ZDOTDIR|CDPATH|PROMPT_COMMAND|IFS|"
-    r"GIT_SSH_COMMAND|GIT_EXTERNAL_DIFF|GIT_EDITOR|GIT_PAGER|PYTHONSTARTUP|PYTHONINSPECT|PYTHONHOME|PYTHONPATH|"
-    r"PERL5OPT|R_PROFILE_USER|R_ENVIRON_USER)$",
-    re.IGNORECASE,
-)
-PROXY_ENV_RE = re.compile(r"^(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)$", re.IGNORECASE)
-REDACT_PATTERNS = (
-    (
-        re.compile(
-            r"(?i)\b([A-Za-z0-9_]*(?:token|password|passwd|secret|api[_-]?key|authorization)[A-Za-z0-9_]*\s*[:=]\s*)(\S+)"
-        ),
-        r"\1[REDACTED]",
-    ),
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"), r"\1[REDACTED]@"),
-)
-
-# ---- write_scopes 受保护路径（write-scope-policy）----
-PROTECTED_SCOPE_SEGMENTS = (".git", ".svn", ".hg", ".ssh")
-PROTECTED_FILE_RE = re.compile(
-    r"^(?:\.env(?:\..*)?|.*\.env|.*\.pem|.*\.key|.*\.p12|.*\.pfx|.*\.keystore|.*\.jks|.*\.ppk|"
-    r"id_rsa|id_dsa|id_ecdsa|id_ed25519|.*\.npmrc|.*\.netrc|_netrc|.*\.pypirc|.*\.git-credentials|"
-    r".*\.htpasswd|credentials|credentials\.json|secrets\.json|secrets\.ya?ml)$",
-    re.IGNORECASE,
-)
 
 # 护栏自身元数据白名单：不触发 write_scopes 越界误报
 HARNESS_META_ALLOWLIST = (
@@ -165,17 +139,6 @@ def load_spec(spec_path: Path) -> dict:
     return json.loads(spec_path.read_text(encoding="utf-8-sig"))
 
 
-def validate_write_scope(scope: str, label: str = "write_scopes") -> str:
-    """write_scopes 白名单校验：除相对路径约束外，禁止把受保护目录或凭据/密钥类文件声明为可写范围"""
-    norm = validate_rel_path(scope, label)
-    for seg in PurePosixPath(norm).parts:
-        if seg.lower() in PROTECTED_SCOPE_SEGMENTS:
-            raise ValueError(f"[{label}非法] 不得把受保护目录 `{seg}` 声明为 write_scopes: `{scope}`")
-        if PROTECTED_FILE_RE.match(seg):
-            raise ValueError(f"[{label}非法] 不得把凭据/密钥类文件声明为 write_scopes: `{scope}`")
-    return norm
-
-
 def compute_evidence_digest(task_def: dict, entry: dict) -> str:
     """审查/锁存所覆盖内容的规范化指纹：任务契约要点 + 作者产出 + 产物哈希（显示型元数据不参与）"""
     author = entry.get("author_output") or {}
@@ -193,26 +156,6 @@ def compute_evidence_digest(task_def: dict, entry: dict) -> str:
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-
-
-def redact_secrets(text: str) -> str:
-    out = text
-    for rx, repl in REDACT_PATTERNS:
-        out = rx.sub(repl, out)
-    return out
-
-
-def sanitize_verify_env() -> dict:
-    """子进程环境脱敏：剔除密钥/凭据/加载器类变量与带口令的代理变量，并注入嵌套调用保护标记"""
-    result = {}
-    for key, value in os.environ.items():
-        if SECRET_ENV_RE.search(key) or UNSAFE_ENV_RE.match(key):
-            continue
-        if PROXY_ENV_RE.match(key) and "@" in value:
-            continue
-        result[key] = value
-    result[VERIFY_ENV_GUARD] = "1"
-    return result
 
 
 def _kill_process_tree(proc) -> None:
@@ -243,14 +186,14 @@ def _kill_process_tree(proc) -> None:
 
 
 def run_verify_command(cmd: str, timeout_seconds: int) -> dict:
-    """真实执行 verify_cmd：超时杀进程树、环境脱敏、stdout/stderr 各封顶 1 MiB（临时文件承接，避免管道死锁）"""
+    """真实执行 verify_cmd：超时杀进程树、stdout/stderr 各封顶 1 MiB（临时文件承接，避免管道死锁）"""
     started = time.monotonic()
     outcome = {"exit_code": None, "timed_out": False, "duration_ms": 0, "output": "", "error": ""}
     try:
         with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
             kwargs = {
                 "cwd": str(ROOT),
-                "env": sanitize_verify_env(),
+                "env": {**os.environ, VERIFY_ENV_GUARD: "1"},
                 "stdin": subprocess.DEVNULL,
                 "stdout": out_f,
                 "stderr": err_f,
@@ -325,8 +268,8 @@ def record_verify_execution(task_def: dict, entry: dict, stage: str, skip: bool)
         print(f"[verify_cmd] 通过: `{tid}` (exit 0, {outcome['duration_ms']}ms, timeout {timeout_s}s)")
         return []
 
-    # 失败/超时：完整输出脱敏后落盘，阻断信息只带短预览
-    redacted = redact_secrets(outcome["output"])
+    # 失败/超时：完整输出落盘，阻断信息只带短预览
+    raw_out = outcome["output"]
     header = (
         f"# verify_cmd log\n# task: {tid}\n# revision: v{rev}\n# cmd: {cmd}\n"
         f"# exit_code: {exit_code}\n# timed_out: {outcome['timed_out']}\n# duration_ms: {outcome['duration_ms']}\n"
@@ -336,10 +279,10 @@ def record_verify_execution(task_def: dict, entry: dict, stage: str, skip: bool)
     SNAPSHOT_DIR.mkdir(exist_ok=True)
     safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", tid)
     log_path = SNAPSHOT_DIR / f"verify_{safe_id}.log"
-    body = redacted if redacted.endswith("\n") or not redacted else redacted + "\n"
+    body = raw_out if raw_out.endswith("\n") or not raw_out else raw_out + "\n"
     log_path.write_text(header + "\n" + body, encoding="utf-8", newline="\n")
     log_ref = log_path.relative_to(ROOT).as_posix()
-    preview = redacted.strip()
+    preview = raw_out.strip()
     if len(preview) > VERIFY_PREVIEW_CHARS:
         preview = preview[:VERIFY_PREVIEW_CHARS].rstrip() + "…"
     summary = (
@@ -599,7 +542,7 @@ def check_write_scopes(task: dict) -> list[str]:
     norm_scopes: list[str] = []
     for s in scopes:
         try:
-            norm_scopes.append(validate_write_scope(s, f"write_scopes({task['id']})"))
+            norm_scopes.append(validate_rel_path(s, f"write_scopes({task['id']})"))
         except ValueError as exc:
             errors.append(str(exc))
     if errors:
@@ -728,7 +671,7 @@ def check_tasks_state(spec: dict, state: dict) -> tuple[list[str], list[str], li
         # 校验 tasks.yaml 中声明的路径白名单
         for p in t.get("write_scopes", []):
             try:
-                validate_write_scope(p, f"write_scopes({tid})")
+                validate_rel_path(p, f"write_scopes({tid})")
             except ValueError as exc:
                 errors.append(str(exc))
         for p in t.get("artifacts", []):

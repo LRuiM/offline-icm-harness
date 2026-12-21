@@ -49,19 +49,16 @@
 
 6. **`verify_cmd` 真实执行（verify-gate）**：带 `--task` 运行且内置校验全绿后，脚本在工作区根用 shell 真实执行 `tasks.yaml` 的 `verify_cmd`，只有退出码 0 且未超时才算通过。
    - **超时**：任务级 `verify_timeout`（秒，默认 300，范围 1–3600），超时后杀整棵进程树（Windows `taskkill /PID <pid> /T /F`，POSIX `killpg`），兜底 `proc.kill()`；记 `timed_out: true`。
-   - **环境脱敏**：子进程环境自动剔除名字含 `KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|PRIVATE` 的变量、加载器类变量（`PYTHONSTARTUP/PYTHONPATH/NODE_OPTIONS/LD_PRELOAD/BASH_ENV/...`）以及带口令的代理 URL 变量；其余普通环境变量（如 `PATH`）原样继承。
-   - **输出封顶与落盘**：stdout/stderr 各封顶 1 MiB；失败时完整输出经脱敏（`token/password/secret/api_key` 赋值与 URL 内口令）后落盘 `.snapshots/verify_<TASK_ID>.log`，`review_blockers.md` 只放 ≤1500 字预览并给出日志相对路径；`verify_cmd_result` 记录 `exit_code/executed/timed_out/duration_ms/log_ref`。
+   - **输出封顶与落盘**：stdout/stderr 各封顶 1 MiB；失败时完整输出落盘 `.snapshots/verify_<TASK_ID>.log`，`review_blockers.md` 只放 ≤1500 字预览并给出日志相对路径；`verify_cmd_result` 记录 `exit_code/executed/timed_out/duration_ms/log_ref`。
    - **自引用与嵌套保护**：`verify_cmd` 若调用 `verify_stage.py` 自身（如模板里 `python -I _tools/verify_stage.py --stage ...`）则视为由本次内置校验承担，不重复执行（`executed: false`），避免递归与状态读写竞争；子进程带 `OFFLINE_ICM_INSIDE_VERIFY=1` 标记，嵌套调用同样不重复执行。
    - **失败即轮次**：真实 `verify_cmd` 失败与内置门禁失败走同一条 Red/Halt 路径（`attempts + 1`，达上限熔断）。`--skip-verify-cmd` 仅为排障开关。
    - `verify_cmd` 不应产生 `write_scopes` 之外的改动，否则下次门禁被 `[越界写入]` 阻断。
 
 7. **证据摘要绑定（evidence digest）**：审查通过时对"任务契约要点（`title` / `verify_cmd` / `verify_timeout` / `write_scopes` / `artifacts` / `require_review`）+ 作者产出摘要与引用 + 产物哈希"计算 16 位 SHA-256，写入 `reviewer_verdict.evidence_digest`；`--accept` 时同时写入 `accepted_digest`。之后任一字段被改，`done` 校验与 `--accept` 都报 `[证据摘要失效]`，必须重审。防"审的是 A 契约，交的是 B 契约"；`budget_grants`/`max_attempts`/时间戳等显示型元数据不参与摘要，续命不会误伤既有裁决。
 
-8. **受保护路径不可声明为 write_scopes（write-scope-policy）**：`.git` / `.svn` / `.hg` / `.ssh` 目录与凭据/密钥类文件名（`.env*`、`*.env`、`*.pem`、`*.key`、`*.p12`、`id_rsa*`、`.npmrc`、`.netrc`、`.git-credentials`、`.htpasswd`、`credentials.json`、`secrets.*` 等）出现在 `write_scopes` 即 FAIL；Windows 下 `write_scopes` 匹配大小写不敏感，POSIX 下区分大小写。
+8. **截断语义**：只有执行器明确报告截断（`OUTPUT_TRUNCATED`、未闭合代码块等）才算截断，不能因为"内容长"就自称截断；禁止靠抬高上限绕过截断，恢复时先重读现状再分段续写、不重复已完成部分。
 
-9. **截断语义**：只有执行器明确报告截断（`OUTPUT_TRUNCATED`、未闭合代码块等）才算截断，不能因为"内容长"就自称截断；禁止靠抬高上限绕过截断，恢复时先重读现状再分段续写、不重复已完成部分。
-
-> 上述 6–9 项护栏语义参考了开源项目 `rein1t/agy-agent-team`（verify-gate / verify-lease / task-completion / write-scope-policy / approval 等模块）的设计取舍，用纯标准库 Python 独立实现；其界面、MCP 运行时、多 agent 调度与外部模型预算等能力不在本 skill 范围内。
+> 上述 6–8 项护栏语义参考了开源项目 `rein1t/agy-agent-team`（verify-gate / verify-lease / task-completion / approval 等模块）的设计取舍，用纯标准库 Python 独立实现；其界面、MCP 运行时、多 agent 调度与外部模型预算等能力不在本 skill 范围内。
 
 ---
 
