@@ -37,7 +37,7 @@
    - 遇到 `STATE_CORRUPT`、`REVIEW_UNAVAILABLE`、`INVALID_VERDICT_PREFIX`、`OUTPUT_TRUNCATED` 或外部上报 `--halt <TASK_ID> --reason <CODE> --detail "<现场>"` 时，立即落盘 `review_blockers.md` 并以退出码 `2` 停机，禁止自动重试或跳过审查；人工确认后用 `--clear-halt <TASK_ID>` 解除。
 4. **`output` 长度封顶 + 相对路径白名单 + `write_scopes` 越界校验**：
    - 内联摘要上限 `1500` 字符，超长内容必须落盘并用相对路径引用；所有路径字段正则拦截 `..`、绝对路径与盘符。
-   - 带 `--task <TASK_ID>` 运行时，脚本通过 `git status --porcelain -uall` 核对全部已修改与新建未跟踪文件；除任务声明的 `write_scopes` 与护栏自身元数据白名单（`HANDOFF.md`、`tasks.yaml`、`review_blockers.md`、`decisions/task_state.json`、`decisions/dead_ends_and_rulings.md`、`.snapshots/`）外，任何改动直接判 `[越界写入]` 阻断。
+   - 带 `--task <TASK_ID>` 运行时，脚本通过 `git status --porcelain -uall` 核对全部已修改与新建未跟踪文件；除任务声明的 `write_scopes` 与护栏自身元数据白名单（`AGENTS.md`、`HANDOFF.md`、`tasks.yaml`、`review_blockers.md`、`decisions/task_state.json`、`decisions/dead_ends_and_rulings.md`、`decisions/active_index.md`、`.snapshots/`）外，任何改动直接判 `[越界写入]` 阻断。
 5. **显式轮次与续命授权**：
    - 每次门禁失败（含真实 `verify_cmd` 失败/超时）或独立审查打回，跨会话持久累加 `attempts`；达到 `max_attempts`（默认 3）自动进入 `BUDGET_EXHAUSTED` 停机态（退出码 2）。追加预算只抬上限，不清空已发生的失败计数、既有证据或审查结论。
    - 禁止 Agent 自动加预算，必须由人工显式执行：
@@ -69,9 +69,10 @@
 ```text
 你现在是独立只读审查者（Auditor），不修改任何源代码或报告文件。
 请仅基于以下材料进行对抗式核查：
-1. decisions/active_spec.json 与 decisions/dead_ends_and_rulings.md
-2. 原始分析日志 / diagnostics_gate.json
+1. decisions/active_spec.json 与 decisions/active_index.md
+2. 当前任务定义、相关原始分析日志和 diagnostics_gate.json
 3. .snapshots/ 下的最新 .diff 与目标交付文件
+4. 只有索引无法判定取代关系时才升级读取 decisions/dead_ends_and_rulings.md
 
 硬性输出格式（缺失首行前缀或截断将自动触发门禁停机）：
 - 通过时首行必须严格以 `APPROVED:` 开头，后接不少于一条可核验的证据摘要（引用具体数值/文件名）。

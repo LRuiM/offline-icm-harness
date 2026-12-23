@@ -57,11 +57,36 @@
   ],
   "graphify_gate": {
     "graph_file": "graphify-out/graph.json",
-    "watch_dirs": ["decisions", "concepts", "plans", "claims", "sources"],
+    "watch_dirs": [
+      "decisions",
+      "concepts",
+      "plans",
+      "claims",
+      "sources"
+    ],
     "strict": false
   },
   "targets": {
     "report_md": "",
     "report_docx": ""
+  },
+  "cold_read_policy": {
+    "version": "offline-icm-cold-read/v2.1",
+    "trigger": "only_when_task_enters_project_controlled_directory",
+    "l0_paths": [
+      "decisions/CONTEXT.md",
+      "HANDOFF.md",
+      "decisions/active_spec.json",
+      "decisions/active_index.md"
+    ],
+    "l1_paths": [
+      "tasks.yaml",
+      "decisions/dead_ends_and_rulings.md"
+    ],
+    "budget_warning": {
+      "handoff_max_bytes": 8192,
+      "handoff_max_lines": 80,
+      "l0_total_max_bytes": 12288
+    }
   }
 }

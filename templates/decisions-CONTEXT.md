@@ -1,13 +1,16 @@
-# decisions — 唯一生效口径、裁决账本与负向记忆
+# decisions — 唯一生效口径与历史裁决
 
-One job: 存放本项目的**唯一生效口径**（`active_spec.json`）与**负向记忆/口径裁决账本**（`dead_ends_and_rulings.md`）。新会话冷读时，本目录优先级高于历史 `concepts/` 与 `plans/` 卡片。
+本目录存放项目唯一生效口径、动态任务状态、跨会话裁决和脚本生成的活跃索引。新会话优先读取摘要和索引，完整账本按需查证。
 
 | 文件 | 用途 |
 |---|---|
-| [active_spec.json](active_spec.json) | 机器可读的唯一生效主口径、必现锚点、已淘汰口径黑名单、代码红线与目标交付件（供 `_tools/verify_stage.py` 直接读取） |
-| [dead_ends_and_rulings.md](dead_ends_and_rulings.md) | 只增不删的负向记忆与裁决记录（被否决方案、已证伪旧卡片、踩坑禁区） |
+| active_spec.json | 机器可读的唯一生效主口径、红线和目标产物 |
+| active_index.md | 由门禁脚本从历史账本自动生成的活跃 R/DE 摘要 |
+| dead_ends_and_rulings.md | 只增不删的跨会话裁决和死胡同原始账本 |
+| task_state.json | 由门禁脚本维护的动态任务状态，不作为默认冷读全文 |
 
-## 规则
+规则：
 
-1. 历史概念卡与当前裁决冲突时，以本目录最新 `Ruling` 为准，并将旧卡标为 `status: superseded`。
-2. 改动后运行：`python -I _tools/verify_stage.py --stage all`。
+1. 历史概念卡与当前裁决冲突时，以 active_spec.json 和账本中仍活跃的裁决为准。
+2. 人工只修改 dead_ends_and_rulings.md，不要手工编辑 active_index.md 或 task_state.json。
+3. 改动后运行 python -I _tools/verify_stage.py --stage all。

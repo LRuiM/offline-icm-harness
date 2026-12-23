@@ -1,27 +1,22 @@
 ---
 type: decision-log
-description: {{PROJECT_NAME}} 负向记忆与口径裁决账本（冷读第一顺位，防误抄旧卡片与重复踩坑）。
+description: {{PROJECT_NAME}} 的跨会话裁决与死胡同账本。
 tags: [decisions, dead-ends, rulings]
 status: active
 ---
 
-# 负向记忆与口径裁决账本（Dead Ends & Rulings）
+# 裁决与死胡同账本
 
-> **冷读规则**：任何新会话改代码、写报告、更新卡片前，先读本文件。若历史 `concepts/`、`plans/` 或旧草稿与本文件冲突，一律以最新 `Ruling` 为准。
+只有会影响后续决策或跨会话复用的内容才写入本文件。一次性调试过程放入 .snapshots/ 或 docs/，正文保留路径指针。
 
----
+## 记录格式
 
-## 一、已生效核心裁决（Rulings）
+    ## R-001 [ACTIVE] — short title
+    decision: one-sentence rule | supersedes: none
+    evidence: .snapshots/r001.md | scope: project
 
-### Ruling-001（{{DATE}}）：初始主口径与原件保护
-- **裁决**：（在此写明唯一生效主分析口径、核心参数/软件框架与交付标准）
-- **替代（Supersedes）**：无
-- **证据**：（填写相对路径链接到方案、数据或分析记录）
+    ## DE-001 [ACTIVE] — short title
+    failure: one-sentence failure mode | supersedes: none
+    evidence: docs/de001.md | recovery: short action
 
----
-
-## 二、已证伪路径与死胡同（Dead Ends）
-
-| 编号 | 被否决做法 / 踩过的坑 | 实证原因 | 正确替代 |
-|---|---|---|---|
-| **DE-01** | （示例：某旧方案或已证伪旧卡片结论） | （简明量化原因） | （当前唯一生效做法） |
+verify_stage.py 会解析 R-xx 和 DE-xx，并根据 supersedes 关系生成 decisions/active_index.md。人工只维护本账本，不手工维护活跃索引。

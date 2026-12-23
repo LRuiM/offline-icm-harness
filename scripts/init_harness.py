@@ -77,10 +77,12 @@ def main() -> None:
     }
 
     actions = [
+        render_template(TMPL_DIR / "AGENTS.md", root / "AGENTS.md", mapping, args.force),
         render_template(TMPL_DIR / "decisions-CONTEXT.md", root / "decisions" / "CONTEXT.md", mapping, args.force),
         render_template(TMPL_DIR / "active_spec.json", root / "decisions" / "active_spec.json", mapping, args.force),
         render_template(TMPL_DIR / "dead_ends_and_rulings.md", root / "decisions" / "dead_ends_and_rulings.md", mapping, args.force),
         render_template(TMPL_DIR / "task_state.json", root / "decisions" / "task_state.json", mapping, args.force),
+        render_template(TMPL_DIR / "active_index.md", root / "decisions" / "active_index.md", mapping, args.force),
         render_template(TMPL_DIR / "HANDOFF.md", root / "HANDOFF.md", mapping, args.force),
         render_template(TMPL_DIR / "tasks.yaml", root / "tasks.yaml", mapping, args.force),
         render_template(TMPL_DIR / "gitignore.tmpl", root / ".gitignore", mapping, args.force),
@@ -95,7 +97,7 @@ def main() -> None:
 
     print("\n下一步：")
     print(f"  1. 编辑 {root / 'decisions' / 'active_spec.json'} 填入主口径锚点、旧口径黑名单与目标产物路径")
-    print(f"  2. 在根目录 AGENTS.md 中把 HANDOFF.md 与 decisions/dead_ends_and_rulings.md 设为冷读第一顺位")
+    print(f"  2. 仅在项目任务触发时读取 L0：decisions/CONTEXT.md、HANDOFF.md、active_spec.json、active_index.md")
     print(f"  3. 运行: python -I \"{root / '_tools' / 'verify_stage.py'}\" --stage all")
 
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-通用离线 ICM 确定性阶段门禁与状态机脚本 v2.1（100% Python 标准库，支持 python -I 隔离模式）
+通用离线 ICM 确定性阶段门禁与状态机脚本 v2.2（100% Python 标准库，支持 python -I 隔离模式）
 
 退出码约定:
   0 — PASS（全部硬校验通过）
@@ -51,12 +51,22 @@ except Exception:
 ROOT = Path(__file__).resolve().parent.parent
 SPEC_PATH = ROOT / "decisions" / "active_spec.json"
 STATE_PATH = ROOT / "decisions" / "task_state.json"
+ACTIVE_INDEX_PATH = ROOT / "decisions" / "active_index.md"
+HANDOFF_PATH = ROOT / "HANDOFF.md"
 SNAPSHOT_DIR = ROOT / ".snapshots"
 BLOCKERS_PATH = ROOT / "review_blockers.md"
 
 W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 MAX_INLINE_CHARS = 1500
+DEFAULT_HANDOFF_WARN_BYTES = 8192
+DEFAULT_HANDOFF_WARN_LINES = 80
+DEFAULT_L0_WARN_BYTES = 12288
+DEFAULT_COLD_READ_POLICY = {
+    "handoff_max_bytes": DEFAULT_HANDOFF_WARN_BYTES,
+    "handoff_max_lines": DEFAULT_HANDOFF_WARN_LINES,
+    "l0_total_max_bytes": DEFAULT_L0_WARN_BYTES,
+}
 DEFAULT_MAX_ATTEMPTS = 3
 
 # ---- verify_cmd 真实执行（verify-gate）参数 ----
@@ -74,6 +84,7 @@ HARNESS_META_ALLOWLIST = (
     "review_blockers.md",
     "decisions/task_state.json",
     "decisions/dead_ends_and_rulings.md",
+    "decisions/active_index.md",
     ".snapshots/",
 )
 
@@ -330,6 +341,160 @@ def save_task_state(state_path: Path, state: dict) -> None:
     tmp = state_path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     tmp.replace(state_path)
+
+
+
+DECISION_HEADING_RE = re.compile(r"^#{2,3}\s+(?:(?P<legacy>Ruling)-(?P<legacy_num>\d+)|(?P<code>(?:R|DE)-\d+))\s*(?:\[(?P<status>ACTIVE|SUPERSEDED|RETIRED)\])?\s*(?:[—-]\s*)?(?P<title>.*)$", re.IGNORECASE | re.MULTILINE)
+CODE_RE = re.compile(r"\b(?:R|DE)-\d+\b", re.IGNORECASE)
+
+
+def parse_decision_entries() -> list[dict]:
+    ledger = ROOT / "decisions" / "dead_ends_and_rulings.md"
+    if not ledger.is_file():
+        return []
+    text = ledger.read_text(encoding="utf-8-sig", errors="replace")
+    matches = list(DECISION_HEADING_RE.finditer(text))
+    entries: list[dict] = []
+    for index, match in enumerate(matches):
+        body_end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        body = text[match.end():body_end]
+        entry_id = (f"R-{match.group('legacy_num')}" if match.group('legacy') else match.group('code')).upper()
+        explicit = (match.group('status') or "").upper()
+        title = " ".join((match.group('title') or "").split()).strip() or "(untitled)"
+        supersedes: list[str] = []
+        for marker in re.finditer(r"(?:supersedes|替代|supersede)\s*[:：]?\s*([^\n]+)", body, re.IGNORECASE):
+            supersedes.extend(code.upper() for code in CODE_RE.findall(marker.group(1)))
+        status = explicit
+        if not status:
+            status_match = re.search(r"(?:status|状态)\s*[:：]\s*(active|superseded|retired|生效|已替代|退役)", body, re.IGNORECASE)
+            status = (status_match.group(1).upper() if status_match else "ACTIVE")
+            status = {"生效": "ACTIVE", "已替代": "SUPERSEDED", "退役": "RETIRED"}.get(status, status)
+        entries.append({"id": entry_id, "title": title, "status": status, "supersedes": supersedes})
+    known = {entry["id"] for entry in entries}
+    for legacy in re.finditer(r"^\s*\|\s*\*\*(DE-\d+)\*\*\s*\|\s*([^|]+)\|", text, re.IGNORECASE | re.MULTILINE):
+        entry_id = legacy.group(1).upper()
+        if entry_id not in known:
+            entries.append({"id": entry_id, "title": " ".join(legacy.group(2).split()), "status": "ACTIVE", "supersedes": []})
+    replaced = {code for entry in entries for code in entry["supersedes"]}
+    for entry in entries:
+        entry["active"] = entry["status"] not in {"SUPERSEDED", "RETIRED"} and entry["id"] not in replaced
+    return entries
+
+
+def build_active_index() -> str:
+    ledger = ROOT / "decisions" / "dead_ends_and_rulings.md"
+    digest = hashlib.sha256(ledger.read_bytes()).hexdigest() if ledger.is_file() else "missing"
+    entries = [entry for entry in parse_decision_entries() if entry["active"]]
+    lines = [
+        "# Active decision index",
+        "",
+        "> GENERATED FILE. Do not edit manually.",
+        "> Source: decisions/dead_ends_and_rulings.md",
+        f"> Source SHA-256: {digest}",
+        "",
+    ]
+    if not entries:
+        lines.append("No active R-xx or DE-xx entries have been indexed yet.")
+    else:
+        lines.extend(["| ID | Title | Supersedes |", "|---|---|---|"])
+        for entry in entries:
+            supersedes = ", ".join(entry["supersedes"]) or "—"
+            lines.append(f"| {entry['id']} | {entry['title']} | {supersedes} |")
+    return "\n".join(lines) + "\n"
+
+
+def refresh_active_index() -> None:
+    ACTIVE_INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temp = ACTIVE_INDEX_PATH.with_suffix(".md.tmp")
+    temp.write_text(build_active_index(), encoding="utf-8", newline="\n")
+    temp.replace(ACTIVE_INDEX_PATH)
+
+
+def cold_read_policy(spec: dict | None) -> dict[str, int]:
+    policy = dict(DEFAULT_COLD_READ_POLICY)
+    configured = (spec or {}).get("cold_read_policy", {})
+    budget = configured.get("budget_warning", {}) if isinstance(configured, dict) else {}
+    for key in policy:
+        value = budget.get(key)
+        if isinstance(value, (int, float)) and int(value) > 0:
+            policy[key] = int(value)
+    return policy
+
+
+def decision_index_warnings() -> list[str]:
+    ledger = ROOT / "decisions" / "dead_ends_and_rulings.md"
+    if not ledger.is_file():
+        return []
+    text = ledger.read_text(encoding="utf-8-sig", errors="replace")
+    entries = parse_decision_entries()
+    known = {entry["id"] for entry in entries}
+    warnings: list[str] = []
+    replaced = {code for entry in entries for code in entry["supersedes"]}
+    for entry in entries:
+        for code in entry["supersedes"]:
+            if code not in known:
+                warnings.append(f"[活跃索引] {entry['id']} 的 supersedes 指向不存在的 {code}")
+        if entry["status"] == "ACTIVE" and entry["id"] in replaced:
+            warnings.append(f"[活跃索引] {entry['id']} 标记为 ACTIVE，但已被其他条目 supersedes")
+    heading_like = re.compile(r"^#{2,6}\s+(?:(?:Ruling)-\d+|(?:R|DE)-\d+)", re.IGNORECASE | re.MULTILINE)
+    recognized = list(DECISION_HEADING_RE.finditer(text))
+    if len(heading_like.findall(text)) > len(recognized):
+        warnings.append("[活跃索引] 存在无法解析的裁决标题，已跳过索引；请改为 R-xx/DE-xx 或 Ruling-xxx 格式")
+    table_ids = {match.group(1).upper() for match in re.finditer(r"^\s*\|\s*\*\*(DE-\d+)\*\*\s*\|", text, re.IGNORECASE | re.MULTILINE)}
+    missing_table = sorted(table_ids - known)
+    if missing_table:
+        warnings.append("[活跃索引] 表格死胡同未被索引: " + ", ".join(missing_table))
+    return warnings
+
+
+def cold_read_warnings(spec: dict | None = None) -> list[str]:
+    warnings: list[str] = []
+    policy = cold_read_policy(spec)
+    if not HANDOFF_PATH.is_file():
+        warnings.append("[冷读预算] 缺少 HANDOFF.md")
+        return warnings
+    handoff = HANDOFF_PATH.read_bytes()
+    lines = HANDOFF_PATH.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    if len(handoff) > policy["handoff_max_bytes"]:
+        warnings.append(f"[冷读预算] HANDOFF.md 为 {len(handoff)} bytes，超过 {policy['handoff_max_bytes']} bytes 警戒值")
+    if len(lines) > policy["handoff_max_lines"]:
+        warnings.append(f"[冷读预算] HANDOFF.md 为 {len(lines)} 行，超过 {policy['handoff_max_lines']} 行警戒值")
+    l0_paths = [ROOT / "decisions" / "CONTEXT.md", HANDOFF_PATH, ROOT / "decisions" / "active_spec.json", ACTIVE_INDEX_PATH]
+    total = sum(path.stat().st_size for path in l0_paths if path.is_file())
+    if total > policy["l0_total_max_bytes"]:
+        warnings.append(f"[冷读预算] L0 文件合计 {total} bytes，超过 {policy['l0_total_max_bytes']} bytes 警戒值")
+    warnings.extend(decision_index_warnings())
+    return warnings
+
+
+def print_compact_status(spec: dict) -> None:
+    state = load_task_state(STATE_PATH, required=False)
+    tasks = state.get("tasks", {}) if isinstance(state, dict) else {}
+    active = []
+    for task_id, item in tasks.items():
+        status = item.get("status", "pending")
+        if status not in {"accepted", "done"}:
+            active.append(f"{task_id}: status={status}, revision={item.get('revision', 0)}, attempts={item.get('attempts', 0)}/{item.get('max_attempts', DEFAULT_MAX_ATTEMPTS)}")
+    ready_tasks = []
+    try:
+        _, _, ready_tasks, _ = check_tasks_state(spec, state)
+    except Exception:
+        ready_tasks = []
+    print("OFFLINE_ICM_STATUS")
+    print(f"project={spec.get('project_name', '<unnamed>')}")
+    print(f"active_index={'present' if ACTIVE_INDEX_PATH.is_file() else 'missing'}")
+    print("tasks=" + ("; ".join(active[:12]) if active else "none"))
+    if ready_tasks:
+        first = ready_tasks[0]
+        print(f"next_ready={first.get('id', '')} — {first.get('title', '')}")
+        if first.get("verify_cmd"):
+            print(f"next_ready_verify={first['verify_cmd']}")
+        if len(ready_tasks) > 1:
+            print("next_ready_more=" + ", ".join(item.get("id", "") for item in ready_tasks[1:8] if item.get("id")))
+    else:
+        print("next_ready=none")
+    for warning in cold_read_warnings(spec):
+        print("WARNING " + warning)
 
 
 def ensure_task_entry(state: dict, task_id: str, max_attempts: int = DEFAULT_MAX_ATTEMPTS) -> dict:
@@ -1202,6 +1367,9 @@ def main() -> None:
     parser.add_argument("--skip-verify-cmd", action="store_true", help="仅调试用：跳过真实执行 tasks.yaml 的 verify_cmd（默认在 --task 门禁通过后真实执行）")
     parser.add_argument("--accept", action="store_true", help="硬校验全绿且满足审查要求后锁存快照与 accepted_revision")
     parser.add_argument("--commit", help="配合 --accept 使用：锁存快照后执行纯本地 git commit")
+    parser.add_argument("--status", action="store_true", help="输出精简项目状态、活跃索引状态和冷读预算 Warning")
+    parser.add_argument("--refresh-active-index", action="store_true", help="从账本重新生成 active_index.md")
+    parser.add_argument("--check-handoff", action="store_true", help="只检查冷读预算，不改变任务状态或 attempts")
 
     # v2 状态机子命令
     parser.add_argument("--record-author", metavar="TASK_ID", help="记录某任务的作者产出摘要")
@@ -1230,6 +1398,22 @@ def main() -> None:
         return
 
     spec = load_spec(Path(args.spec))
+    if args.refresh_active_index:
+        refresh_active_index()
+        print(f"OK: 已生成 {ACTIVE_INDEX_PATH.relative_to(ROOT).as_posix()}")
+        return
+    if args.check_handoff:
+        warnings = cold_read_warnings(spec)
+        if warnings:
+            for warning in warnings:
+                print("WARNING " + warning)
+        else:
+            print("OK: 冷读预算未超警戒值。")
+        return
+    if args.status:
+        refresh_active_index()
+        print_compact_status(spec)
+        return
     if args.record_author:
         handle_record_author(args.record_author, args.summary, args.ref or None, spec)
         return
@@ -1258,6 +1442,7 @@ def main() -> None:
             print(f"[自动 Reopen] 检测到 `{args.task}` 产物变更，revision 已递增至 v{task_entry['revision']}（旧审核已作废）。")
 
     all_errors: list[str] = []
+    refresh_active_index()
     all_warnings: list[str] = check_local_git_safety()
     all_halts: list[str] = []
     snapshot_targets: list[tuple[str, str]] = []
@@ -1281,6 +1466,9 @@ def main() -> None:
         e, w = check_code_and_diagnostics(spec)
         all_errors.extend(e)
         all_warnings.extend(w)
+
+    if args.stage == "report":
+        all_warnings.extend(cold_read_warnings(spec))
 
     if args.stage in {"report", "all"}:
         targets: list[tuple[str, Path]] = []
