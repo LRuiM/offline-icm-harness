@@ -1,0 +1,45 @@
+name: repair-and-apply-offline-icm-v2.3
+
+on:
+  push:
+    paths:
+      - .github/workflows/repair-offline-icm-v2.3.yml
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Repair payload and apply release
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import gzip
+          import hashlib
+          from pathlib import Path
+
+          workflow = Path('.github/workflows/apply-offline-icm-v2.3.yml').read_text(encoding='utf-8')
+          block = workflow.split('PATCH_B64: |', 1)[1].split('run: |', 1)[0]
+          encoded = ''.join(block.split())
+          assert len(encoded) == 16108, len(encoded)
+          chars = list(encoded)
+          assert chars[9275] == 'q', chars[9275]
+          chars[9275] = 'g'
+          patch = gzip.decompress(base64.b64decode(''.join(chars), validate=True))
+          assert hashlib.sha256(patch).hexdigest() == 'e2c5ea10abecb7494a3573298d78005be070077eb850b2f91cc52fdb4ccc6fad'
+          Path('/tmp/release.patch').write_bytes(patch)
+          PY
+          git config user.name "maxwell"
+          git config user.email "lrm94618@gmail.com"
+          git rm .github/workflows/apply-offline-icm-v2.3.yml
+          git rm .github/workflows/repair-offline-icm-v2.3.yml
+          git apply --index /tmp/release.patch
+          git commit -m "feat: release offline-icm-harness v2.3"
+          git push origin HEAD:main
