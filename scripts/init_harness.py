@@ -86,6 +86,7 @@ def main() -> None:
         render_template(TMPL_DIR / "HANDOFF.md", root / "HANDOFF.md", mapping, args.force),
         render_template(TMPL_DIR / "tasks.yaml", root / "tasks.yaml", mapping, args.force),
         render_template(TMPL_DIR / "gitignore.tmpl", root / ".gitignore", mapping, args.force),
+        copy_file(TMPL_DIR / "gitattributes.tmpl", root / ".gitattributes", False),
         copy_file(GATE_SRC, root / "_tools" / "verify_stage.py", args.force),
     ]
 

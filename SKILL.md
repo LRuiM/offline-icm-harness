@@ -3,7 +3,7 @@ name: offline-icm-harness
 description: 长流程离线护栏（ICM + Graphify 叠加层）：搭建纯本地决策账本、负向记忆、换班交接、确定性门禁、revision 乐观锁、三栏证据状态机、verify_cmd 真实执行、write_scopes 越界守卫与 .docx/.md 镜像 Diff，适用于机密/离线建模与报告项目。
 ---
 
-# Offline ICM Harness (v2.3)
+# Offline ICM Harness (v2.4)
 
 本 skill 只负责单项目的离线控制面，不定义多 Agent 调度、CLI 编排、模型探活或跨项目路由。
 
@@ -18,12 +18,12 @@ description: 长流程离线护栏（ICM + Graphify 叠加层）：搭建纯本�
 ```bash
 python -I "<SKILL_DIR>/scripts/init_harness.py" --root "<PROJECT_ROOT>" --project "<PROJECT_NAME>" --git-init
 ```
-生成带任务触发条件的根目录导航和单项目冷读入口；不把完整历史账本注入全局或仓库级无条件规则；确认 `git remote -v` 为空。
+生成带任务触发条件的根目录导航、单项目冷读入口和用于稳定文本产物字节指纹的 Git 换行规则。确认 `git remote -v` 为空。
 
 ### 2. 锁定唯一生效口径与任务契约（Spec & Tasks）
 1. 编辑 `decisions/active_spec.json`：填入主口径锚点、旧口径防串味标记、必披露项、红线与代码规则。
 2. 编辑 `decisions/dead_ends_and_rulings.md`：只增不删记录 `Ruling` 与死胡同 `DE-xx`（推翻旧裁决写 `supersedes`）。
-3. 编辑 `tasks.yaml`：拆成带 `depends_on`、`write_scopes`、`max_attempts`、`require_review` 与 `verify_cmd` 的原子任务（动态执行态由脚本自动维护在 `decisions/task_state.json`，禁止手改）。
+3. 编辑 `tasks.yaml`：拆成带 `depends_on`、`write_scopes`、`max_attempts`、`require_review` 与 `verify_cmd` 的原子任务。动态执行态由脚本自动维护在 `decisions/task_state.json`。审查任务在登记作者前明确列出 `artifacts`，并把用于审查的 `--ref` 纳入同一清单。
 
 ### 3. 单阶段执行与硬门禁（Tight Red/Green/Halt Loop）
 每阶段只做 1–2 个就绪任务。完成后记录作者摘要（≤1500 字，长报告填相对路径）并跑门禁：

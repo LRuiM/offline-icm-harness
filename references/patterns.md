@@ -54,6 +54,8 @@
    - **失败即轮次**：真实 `verify_cmd` 失败与内置门禁失败走同一条 Red/Halt 路径（`attempts + 1`，达上限熔断）。`--skip-verify-cmd` 仅为排障开关。
    - `verify_cmd` 不应产生 `write_scopes` 之外的改动，否则下次门禁被 `[越界写入]` 阻断。
 
+在首次登记作者或审查前锁定任务的产物清单。登记作者、检测 Reopen、独立审查和验收应核对相同的产物范围。已有项目引入文本 LF 规则时，先核对变更前后的证据字节指纹。已验收文件的字节有变化时，按项目裁决走差异复审，保留历史验收记录。
+
 7. **证据摘要绑定（evidence digest）**：审查通过时对"任务契约要点（`title` / `verify_cmd` / `verify_timeout` / `write_scopes` / `artifacts` / `require_review`）+ 作者产出摘要与引用 + 产物哈希"计算 16 位 SHA-256，写入 `reviewer_verdict.evidence_digest`；`--accept` 时同时写入 `accepted_digest`。之后任一字段被改，`done` 校验与 `--accept` 都报 `[证据摘要失效]`，必须重审。防"审的是 A 契约，交的是 B 契约"；`budget_grants`/`max_attempts`/时间戳等显示型元数据不参与摘要，续命不会误伤既有裁决。
 
 8. **截断语义**：只有执行器明确报告截断（`OUTPUT_TRUNCATED`、未闭合代码块等）才算截断，不能因为"内容长"就自称截断；禁止靠抬高上限绕过截断，恢复时先重读现状再分段续写、不重复已完成部分。
